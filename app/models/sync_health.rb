@@ -86,7 +86,12 @@ class SyncHealth
       # The newest completion, not the newest completed row by creation: syncs
       # can overlap. Rows without completed_at (older data) fall back to
       # updated_at.
+      # A balances-only run (SimpleFIN marks it in sync_stats) imports no
+      # transactions, so it is not a success for freshness; it still shows up
+      # as the latest attempt. sync_stats is JSON in a text column, written by
+      # Ruby's JSON (no whitespace).
       completed = item.syncs.completed
+        .where("syncs.sync_stats IS NULL OR syncs.sync_stats NOT LIKE ?", '%"balances_only":true%')
       last_success_at = completed.maximum(:completed_at) || completed.maximum(:updated_at)
       latest = item.syncs.ordered.first
       # A connection that has never synced is stale only once it is old enough

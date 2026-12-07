@@ -85,4 +85,14 @@ class SyncHealthTest < ActiveSupport::TestCase
 
     assert_not SyncHealth.new(@family).find_connection(@item.id).syncing
   end
+
+  test "a balances-only run is not a success" do
+    @item.syncs.create!(status: "completed", completed_at: 1.hour.ago, created_at: 1.hour.ago, sync_stats: { "balances_only" => true })
+
+    connection = SyncHealth.new(@family).find_connection(@item.id)
+
+    assert_nil connection.last_success_at
+    assert connection.stale
+    assert_equal "completed", connection.last_attempt[:status]
+  end
 end

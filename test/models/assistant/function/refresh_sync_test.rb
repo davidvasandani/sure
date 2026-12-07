@@ -70,6 +70,7 @@ class Assistant::Function::RefreshSyncTest < ActiveSupport::TestCase
       assert_equal "invalid_arguments", @fn.call({ "provider" => "plaid" })[:error]
       assert_equal "invalid_arguments", @fn.call({ "connection_id" => "" })[:error]
       assert_equal "invalid_arguments", @fn.call({ "connectionId" => @item.id })[:error]
+      assert_equal "invalid_arguments", @fn.call({ "provider" => "" })[:error]
     end
   end
 

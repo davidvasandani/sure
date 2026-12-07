@@ -48,8 +48,11 @@ class Assistant::Function::RefreshSync < Assistant::Function
       return { success: false, error: "invalid_arguments", message: "Unknown argument(s): #{unknown.join(', ')}" }
     end
 
+    # null counts as omitted; an empty string or a provider on its own is a
+    # mistake, never a request to sync everything.
     connection_id = params["connection_id"].presence
-    if connection_id.nil? && (params.key?("connection_id") || params["provider"].present?)
+    provider_given = !params["provider"].nil?
+    if connection_id.nil? && (!params["connection_id"].nil? || provider_given)
       return { success: false, error: "invalid_arguments", message: "Pass a connection_id (with its provider), or neither to sync everything" }
     end
 
