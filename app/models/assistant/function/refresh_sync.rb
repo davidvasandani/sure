@@ -43,6 +43,9 @@ class Assistant::Function::RefreshSync < Assistant::Function
 
   def call(params = {})
     connection_id = params["connection_id"].presence
+    if connection_id.nil? && (params.key?("connection_id") || params["provider"].present?)
+      return { success: false, error: "invalid_arguments", message: "Pass a connection_id (with its provider), or neither to sync everything" }
+    end
 
     if connection_id
       # Only connections this user may manage (SyncHealth applies the same
@@ -72,7 +75,10 @@ class Assistant::Function::RefreshSync < Assistant::Function
 
       sync = item.sync_later
     else
-      if (live = live_sync(family))
+      # A family sync fans out to every connection, so any import still
+      # running (family-wide or one connection's) is reused rather than
+      # started twice.
+      if (live = live_sync(family) || live_connection_sync)
         return sync_result(live, "all connections", coalesced: true)
       end
 
@@ -89,14 +95,14 @@ class Assistant::Function::RefreshSync < Assistant::Function
   private
     # sync_later only reuses a sync from the last five minutes, but a SimpleFIN
     # import waiting out "not ready" answers can run longer. Reuse any sync
-    # still pending or running from the last LIVE_SYNC_WINDOW, so a refresh
-    # never runs a second import against the same provider quota; an older
-    # one is assumed lost (worker restart) and a new sync may start.
-    LIVE_SYNC_WINDOW = 30.minutes
-
+    # still live (SyncHealth::LIVE_SYNC_WINDOW), so a refresh never runs a
+    # second import against the same provider quota.
     def live_sync(target)
-      target.syncs.incomplete.where(cancel_requested_at: nil)
-        .where("syncs.created_at > ?", LIVE_SYNC_WINDOW.ago).ordered.first
+      SyncHealth.live_syncs(target.syncs).ordered.first
+    end
+
+    def live_connection_sync
+      SyncHealth.new(family, user: user).connections.filter_map { |c| live_sync(c.item) }.max_by(&:created_at)
     end
 
     def sync_result(sync, label, coalesced:)

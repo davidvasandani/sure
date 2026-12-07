@@ -13,6 +13,10 @@ class SyncHealth
   STALE_AFTER = 48.hours
   MAX_ERRORS = 10
   MAX_ERROR_LENGTH = 300
+  # A sync pending or running for longer than this is assumed lost (a
+  # worker restart); it no longer counts as running. Long enough for a
+  # SimpleFIN import waiting out "not ready" answers.
+  LIVE_SYNC_WINDOW = 30.minutes
 
   Connection = Data.define(
     :item, :id, :provider, :name, :status, :syncing, :last_success_at,
@@ -56,12 +60,19 @@ class SyncHealth
     # `syncable` scope leaves out because they need reauthentication: those
     # have stopped importing and must still show up (and page).
     def listed_scope(relation)
-      relation.respond_to?(:active) ? relation.active : relation.syncable
+      return relation.active if relation.respond_to?(:active)
+      return relation.where(scheduled_for_deletion: false) if relation.column_names.include?("scheduled_for_deletion")
+
+      relation.all
+    end
+
+    def live_syncs(relation)
+      relation.incomplete.where(cancel_requested_at: nil).where("syncs.created_at > ?", LIVE_SYNC_WINDOW.ago)
     end
 
     # `syncable`: whether the provider would sync it now. A connection that
-    # cannot sync and never has (no credentials yet, or a client-side
-    # provider) is not stale; one that worked before and now cannot, is.
+    # cannot sync and never tried (no credentials yet, or a client-side
+    # provider with no upload) is not stale; one that tried before, is.
     def connection_for(item, association, now: Time.current, stale_after: STALE_AFTER, syncable: true)
       # The newest completion, not the newest completed row by creation: syncs
       # can overlap. Rows without completed_at (older data) fall back to
@@ -81,11 +92,13 @@ class SyncHealth
         status: item.try(:status),
         # Persisted state, not Syncable#syncing? (a 5-minute UI window): a
         # slow SimpleFIN sync can run longer than that.
-        syncing: item.syncs.incomplete.where(cancel_requested_at: nil).exists?,
+        syncing: live_syncs(item.syncs).exists?,
         last_success_at: last_success_at,
         last_attempt: attempt_summary(latest),
         accounts_count: accounts_count(item),
-        stale: (syncable || last_success_at.present?) && reference < now - stale_after
+        # Eligible once it could sync, did sync, or ever tried to (a first
+        # import that failed and then lost its session still counts).
+        stale: (syncable || last_success_at.present? || latest.present?) && reference < now - stale_after
       )
     end
 

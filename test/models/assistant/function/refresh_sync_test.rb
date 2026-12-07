@@ -43,6 +43,21 @@ class Assistant::Function::RefreshSyncTest < ActiveSupport::TestCase
     end
   end
 
+  test "a family-wide refresh reuses a running connection import" do
+    running = @item.syncs.create!(status: "syncing", created_at: 20.minutes.ago)
+
+    assert_no_difference -> { Sync.count } do
+      assert_equal running.id, @fn.call({})[:sync_id]
+    end
+  end
+
+  test "a provider without a connection id is refused" do
+    assert_no_difference -> { Sync.count } do
+      assert_equal "invalid_arguments", @fn.call({ "provider" => "plaid" })[:error]
+      assert_equal "invalid_arguments", @fn.call({ "connection_id" => "" })[:error]
+    end
+  end
+
   test "syncs the whole family without a connection id" do
     assert_difference -> { @family.syncs.count }, 1 do
       result = @fn.call({})

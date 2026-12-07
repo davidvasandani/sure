@@ -72,4 +72,17 @@ class SyncHealthTest < ActiveSupport::TestCase
 
     assert_not_includes SyncHealth.stale_connections.map(&:id), @item.id
   end
+
+  test "a connection that tried and lost its session is stale" do
+    @item.syncs.create!(status: "failed", failed_at: 5.days.ago, created_at: 5.days.ago)
+    SimplefinItem.stubs(:syncable).returns(SimplefinItem.none)
+
+    assert_includes SyncHealth.stale_connections.map(&:id), @item.id
+  end
+
+  test "an abandoned sync does not count as running" do
+    @item.syncs.create!(status: "syncing", created_at: 2.hours.ago)
+
+    assert_not SyncHealth.new(@family).find_connection(@item.id).syncing
+  end
 end
