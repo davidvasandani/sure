@@ -27,7 +27,7 @@ class Provider::Simplefin
   # Across every request one provider instance makes (one sync: discovery
   # plus each history window), so a slow bridge cannot turn a backfill into
   # dozens of requests.
-  NOT_READY_HOPS_PER_INSTANCE = 10
+  NOT_READY_HOPS_PER_INSTANCE = 6
   NOT_READY_DEFAULT_WAIT = 5 # seconds
   NOT_READY_MAX_WAIT = 30 # seconds
 

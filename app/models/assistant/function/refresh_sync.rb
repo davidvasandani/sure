@@ -71,6 +71,10 @@ class Assistant::Function::RefreshSync < Assistant::Function
       label = "#{connection.provider} connection '#{connection.name}'"
       return { success: false, error: "not_syncable", message: "This connection cannot sync until it is reconnected in Settings" } unless item.class.syncable.exists?(item.id)
       if (live = live_sync(item))
+        # Reuse the running import, but still ask the bank for fresh data
+        # where the provider can (Plaid; cooldown-protected, and it schedules
+        # its own follow-up when data arrives).
+        item.request_transactions_refresh_later if item.respond_to?(:request_transactions_refresh_later)
         return sync_result(live, label, coalesced: true)
       end
       if item.respond_to?(:sync_later_with_provider_refresh)

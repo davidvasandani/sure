@@ -474,8 +474,8 @@ class Provider::SimplefinTest < ActiveSupport::TestCase
     @provider.stubs(:sleep)
     not_ready = OpenStruct.new(code: 307, body: "", headers: { "location" => "/simplefin/accounts?version=2" })
     ready = OpenStruct.new(code: 200, body: '{"accounts": []}')
-    # First fetch: 5 hops then ready. Second fetch: only 5 hops left in total.
-    Provider::Simplefin.stubs(:get).returns(*([ not_ready ] * 5 + [ ready ] + [ not_ready ] * 6))
+    # First fetch: 5 hops then ready. Second fetch: only 1 hop left in total.
+    Provider::Simplefin.stubs(:get).returns(*([ not_ready ] * 5 + [ ready ] + [ not_ready ] * 2))
 
     @provider.get_accounts(@access_url)
     error = assert_raises(Provider::Simplefin::SimplefinError) { @provider.get_accounts(@access_url) }
