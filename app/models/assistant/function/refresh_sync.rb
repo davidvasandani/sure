@@ -56,11 +56,17 @@ class Assistant::Function::RefreshSync < Assistant::Function
       connection = matches.first
 
       item = connection.item
-      # As the connection's own Sync button does: providers that can be asked
-      # to fetch from the bank first (Plaid) are asked.
-      item.request_transactions_refresh_later if item.respond_to?(:request_transactions_refresh_later)
-      sync = item.sync_later
       label = "#{connection.provider} connection '#{connection.name}'"
+      if item.respond_to?(:sync_later_with_provider_refresh)
+        # Exactly what the connection's own Sync button does (Plaid: ask the
+        # bank for fresh data, then sync with a follow-up if one is running).
+        before = item.syncs.visible.ordered.first
+        item.sync_later_with_provider_refresh
+        sync = item.syncs.ordered.first
+        return sync_result(sync, label, coalesced: before.present? && before.id == sync.id)
+      end
+
+      sync = item.sync_later
     else
       # As the "Sync all" button does.
       family.request_plaid_transactions_refreshes_later(source: self.class.name)
@@ -68,14 +74,19 @@ class Assistant::Function::RefreshSync < Assistant::Function
       label = "all connections"
     end
 
-    {
-      success: true,
-      queued: true,
-      target: label,
-      sync_id: sync.id,
-      # sync_later reuses a pending or running sync from the last few minutes.
-      coalesced: !sync.previously_new_record?,
-      hint: "The sync runs in the background. Check get_sync_status in a few minutes."
-    }
+    # sync_later reuses a pending or running sync from the last few minutes.
+    sync_result(sync, label, coalesced: !sync.previously_new_record?)
   end
+
+  private
+    def sync_result(sync, label, coalesced:)
+      {
+        success: true,
+        queued: true,
+        target: label,
+        sync_id: sync.id,
+        coalesced: coalesced,
+        hint: "The sync runs in the background. Check get_sync_status in a few minutes."
+      }
+    end
 end

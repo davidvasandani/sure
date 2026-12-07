@@ -24,6 +24,10 @@ class Provider::Simplefin
   # daily request guidance (about 24), so the budget stays small.
   NOT_READY_REDIRECT_CODES = [ 307, 308 ].freeze
   NOT_READY_MAX_HOPS = 5
+  # Across every request one provider instance makes (one sync: discovery
+  # plus each history window), so a slow bridge cannot turn a backfill into
+  # dozens of requests.
+  NOT_READY_HOPS_PER_INSTANCE = 10
   NOT_READY_DEFAULT_WAIT = 5 # seconds
   NOT_READY_MAX_WAIT = 30 # seconds
 
@@ -138,7 +142,8 @@ class Provider::Simplefin
     # responses are re-attempted, not just network-layer failures.
     # One "not ready" budget for the whole fetch: a network or 5xx retry must
     # not start a fresh run of hops (each one is a request against the quota).
-    not_ready_hops = { remaining: NOT_READY_MAX_HOPS }
+    @not_ready_hops_left = NOT_READY_HOPS_PER_INSTANCE if @not_ready_hops_left.nil?
+    not_ready_hops = { remaining: [ NOT_READY_MAX_HOPS, @not_ready_hops_left ].min }
     with_retries("GET /accounts") do |attempt|
       response = get_following_not_ready(accounts_url, access_url, attempt: attempt, budget: not_ready_hops)
 
@@ -159,9 +164,9 @@ class Provider::Simplefin
         Rails.logger.error "SimpleFin API: Server error - Code: #{response.code}, Body: #{response.body}"
         raise SimplefinError.new("SimpleFin server error (#{response.code}). Please try again later.", :server_error)
       when *NOT_READY_REDIRECT_CODES
-        Rails.logger.warn "SimpleFin API: still not ready after #{NOT_READY_MAX_HOPS} redirects"
+        Rails.logger.warn "SimpleFin API: still not ready after the redirect budget"
         raise SimplefinError.new(
-          "SimpleFIN is still preparing your data (it asked to retry #{NOT_READY_MAX_HOPS} times). Try syncing again in a few minutes.",
+          "SimpleFIN is still preparing your data (it kept asking to retry). Try syncing again in a few minutes.",
           :not_ready
         )
       else
@@ -209,6 +214,7 @@ class Provider::Simplefin
       while NOT_READY_REDIRECT_CODES.include?(response.code) && budget[:remaining].positive?
         ensure_not_ready_redirect!(url, response)
         budget[:remaining] -= 1
+        @not_ready_hops_left -= 1 unless @not_ready_hops_left.nil?
         wait = not_ready_wait(response)
         Rails.logger.info "SimpleFin API: response not ready (HTTP #{response.code}), asking again in #{wait}s " \
           "(#{NOT_READY_MAX_HOPS - budget[:remaining]}/#{NOT_READY_MAX_HOPS})"

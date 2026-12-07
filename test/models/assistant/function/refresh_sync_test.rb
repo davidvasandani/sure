@@ -61,12 +61,15 @@ class Assistant::Function::RefreshSyncTest < ActiveSupport::TestCase
     assert_equal "not_found", result[:error]
   end
 
-  test "a Plaid connection is asked to refresh from the bank first" do
+  test "a Plaid connection syncs the way its Sync button does" do
     plaid = plaid_items(:one)
     PlaidItem.any_instance.expects(:request_transactions_refresh_later).once
+    PlaidItem.any_instance.expects(:sync_later_with_follow_up).once
 
     result = @fn.call({ "connection_id" => plaid.id, "provider" => "plaid" })
+
     assert result[:success], result.inspect
+    assert_equal plaid.syncs.ordered.first.id, result[:sync_id]
   end
 
   test "an id shared by two providers needs the provider" do

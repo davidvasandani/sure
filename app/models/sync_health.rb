@@ -66,7 +66,9 @@ class SyncHealth
         provider: association.to_s.delete_suffix("_items"),
         name: item.try(:name).presence || item.try(:institution_name).presence || association.to_s.humanize,
         status: item.try(:status),
-        syncing: item.syncing?,
+        # Persisted state, not Syncable#syncing? (a 5-minute UI window): a
+        # slow SimpleFIN sync can run longer than that.
+        syncing: item.syncs.incomplete.where(cancel_requested_at: nil).exists?,
         last_success_at: last_success_at,
         last_attempt: attempt_summary(latest),
         accounts_count: accounts_count(item),
