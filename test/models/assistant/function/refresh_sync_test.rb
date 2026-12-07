@@ -32,6 +32,17 @@ class Assistant::Function::RefreshSyncTest < ActiveSupport::TestCase
     end
   end
 
+  test "reuses a running import older than five minutes" do
+    running = @item.syncs.create!(status: "syncing", created_at: 20.minutes.ago)
+
+    assert_no_difference -> { Sync.count } do
+      result = @fn.call({ "connection_id" => @item.id, "provider" => "simplefin" })
+
+      assert result[:coalesced]
+      assert_equal running.id, result[:sync_id]
+    end
+  end
+
   test "syncs the whole family without a connection id" do
     assert_difference -> { @family.syncs.count }, 1 do
       result = @fn.call({})

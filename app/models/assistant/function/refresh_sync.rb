@@ -57,6 +57,10 @@ class Assistant::Function::RefreshSync < Assistant::Function
 
       item = connection.item
       label = "#{connection.provider} connection '#{connection.name}'"
+      return { success: false, error: "not_syncable", message: "This connection cannot sync until it is reconnected in Settings" } unless item.class.syncable.exists?(item.id)
+      if (live = live_sync(item))
+        return sync_result(live, label, coalesced: true)
+      end
       if item.respond_to?(:sync_later_with_provider_refresh)
         # Exactly what the connection's own Sync button does (Plaid: ask the
         # bank for fresh data, then sync with a follow-up if one is running).
@@ -68,6 +72,10 @@ class Assistant::Function::RefreshSync < Assistant::Function
 
       sync = item.sync_later
     else
+      if (live = live_sync(family))
+        return sync_result(live, "all connections", coalesced: true)
+      end
+
       # As the "Sync all" button does.
       family.request_plaid_transactions_refreshes_later(source: self.class.name)
       sync = family.sync_later
@@ -79,6 +87,18 @@ class Assistant::Function::RefreshSync < Assistant::Function
   end
 
   private
+    # sync_later only reuses a sync from the last five minutes, but a SimpleFIN
+    # import waiting out "not ready" answers can run longer. Reuse any sync
+    # still pending or running from the last LIVE_SYNC_WINDOW, so a refresh
+    # never runs a second import against the same provider quota; an older
+    # one is assumed lost (worker restart) and a new sync may start.
+    LIVE_SYNC_WINDOW = 30.minutes
+
+    def live_sync(target)
+      target.syncs.incomplete.where(cancel_requested_at: nil)
+        .where("syncs.created_at > ?", LIVE_SYNC_WINDOW.ago).ordered.first
+    end
+
     def sync_result(sync, label, coalesced:)
       {
         success: true,

@@ -12,6 +12,7 @@
 class SyncHealth
   STALE_AFTER = 48.hours
   MAX_ERRORS = 10
+  MAX_ERROR_LENGTH = 300
 
   Connection = Data.define(
     :item, :id, :provider, :name, :status, :syncing, :last_success_at,
@@ -43,13 +44,25 @@ class SyncHealth
     # Stale connections across every family: what the operator check pages on.
     def stale_connections(now: Time.current, stale_after: STALE_AFTER)
       Family::Syncer.syncable_item_associations.flat_map do |association|
-        Family.reflect_on_association(association).klass.syncable.includes(:family).map do |item|
-          connection_for(item, association, now:, stale_after:)
+        klass = Family.reflect_on_association(association).klass
+        syncable_ids = klass.syncable.pluck(:id).to_set
+        listed_scope(klass).map do |item|
+          connection_for(item, association, now:, stale_after:, syncable: syncable_ids.include?(item.id))
         end
       end.select(&:stale)
     end
 
-    def connection_for(item, association, now: Time.current, stale_after: STALE_AFTER)
+    # Every connection not being deleted, including ones a provider's
+    # `syncable` scope leaves out because they need reauthentication: those
+    # have stopped importing and must still show up (and page).
+    def listed_scope(relation)
+      relation.respond_to?(:active) ? relation.active : relation.syncable
+    end
+
+    # `syncable`: whether the provider would sync it now. A connection that
+    # cannot sync and never has (no credentials yet, or a client-side
+    # provider) is not stale; one that worked before and now cannot, is.
+    def connection_for(item, association, now: Time.current, stale_after: STALE_AFTER, syncable: true)
       # The newest completion, not the newest completed row by creation: syncs
       # can overlap. Rows without completed_at (older data) fall back to
       # updated_at.
@@ -72,7 +85,7 @@ class SyncHealth
         last_success_at: last_success_at,
         last_attempt: attempt_summary(latest),
         accounts_count: accounts_count(item),
-        stale: reference < now - stale_after
+        stale: (syncable || last_success_at.present?) && reference < now - stale_after
       )
     end
 
@@ -85,9 +98,15 @@ class SyncHealth
         created_at: sync.created_at&.iso8601,
         completed_at: sync.completed_at&.iso8601,
         failed_at: sync.failed_at&.iso8601,
-        error: sync.error.presence
+        error: sync.error.presence&.truncate(MAX_ERROR_LENGTH)
       }
-      errors = Array(sync.sync_stats.is_a?(Hash) ? sync.sync_stats["errors"] : nil).first(MAX_ERRORS)
+      errors = Array(sync.sync_stats.is_a?(Hash) ? sync.sync_stats["errors"] : nil).first(MAX_ERRORS).map do |error|
+        next error unless error.is_a?(Hash)
+
+        error.slice("name", "category", "message").tap do |e|
+          e["message"] = e["message"].to_s.truncate(MAX_ERROR_LENGTH) if e.key?("message")
+        end
+      end
       summary[:errors] = errors if errors.any?
       summary.compact
     end
@@ -117,10 +136,12 @@ class SyncHealth
 
   def connections
     @connections ||= Family::Syncer.syncable_item_associations.flat_map do |association|
-      family.public_send(association).syncable.filter_map do |item|
+      items = family.public_send(association)
+      syncable_ids = items.syncable.pluck(:id).to_set
+      self.class.listed_scope(items).filter_map do |item|
         next unless self.class.manageable?(item, user)
 
-        self.class.connection_for(item, association, now:, stale_after:)
+        self.class.connection_for(item, association, now:, stale_after:, syncable: syncable_ids.include?(item.id))
       end
     end
   end

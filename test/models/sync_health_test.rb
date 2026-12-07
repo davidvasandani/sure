@@ -59,4 +59,17 @@ class SyncHealthTest < ActiveSupport::TestCase
 
     assert_nil SyncHealth.new(other).find_connection(@item.id)
   end
+
+  test "a connection that needs reauthentication still counts" do
+    @item.syncs.create!(status: "completed", completed_at: 5.days.ago, created_at: 5.days.ago)
+    SimplefinItem.stubs(:syncable).returns(SimplefinItem.none)
+
+    assert_includes SyncHealth.stale_connections.map(&:id), @item.id
+  end
+
+  test "a connection that cannot sync and never has is not stale" do
+    SimplefinItem.stubs(:syncable).returns(SimplefinItem.none)
+
+    assert_not_includes SyncHealth.stale_connections.map(&:id), @item.id
+  end
 end
