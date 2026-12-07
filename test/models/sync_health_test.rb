@@ -102,4 +102,16 @@ class SyncHealthTest < ActiveSupport::TestCase
     assert connection.stale
     assert_equal "completed", connection.last_attempt[:status]
   end
+
+  test "a sync that started recently after a long queue wait is running" do
+    @item.syncs.create!(status: "syncing", created_at: 2.hours.ago, syncing_at: 2.minutes.ago)
+
+    assert SyncHealth.new(@family).find_connection(@item.id).syncing
+  end
+
+  test "an expired session shows as requires_update" do
+    SimplefinItem.any_instance.stubs(:effective_status).returns("requires_update")
+
+    assert_equal "requires_update", SyncHealth.new(@family).find_connection(@item.id).status
+  end
 end

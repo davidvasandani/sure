@@ -75,8 +75,11 @@ class SyncHealth
       scope
     end
 
+    # Measured from when a running sync started (a queue backlog must not
+    # hide a job that has only just begun), or from creation while pending.
     def live_syncs(relation)
-      relation.incomplete.where(cancel_requested_at: nil).where("syncs.created_at > ?", LIVE_SYNC_WINDOW.ago)
+      relation.incomplete.where(cancel_requested_at: nil)
+        .where("COALESCE(syncs.syncing_at, syncs.created_at) > ?", LIVE_SYNC_WINDOW.ago)
     end
 
     # `syncable`: whether the provider would sync it now. A connection that
@@ -108,7 +111,7 @@ class SyncHealth
         id: item.id,
         provider: association.to_s.delete_suffix("_items"),
         name: item.try(:name).presence || item.try(:institution_name).presence || association.to_s.humanize,
-        status: item.try(:status),
+        status: effective_status(item, latest),
         # Persisted state, not Syncable#syncing? (a 5-minute UI window): a
         # slow SimpleFIN sync can run longer than that.
         syncing: live_syncs(item.syncs).exists?,
@@ -142,6 +145,15 @@ class SyncHealth
       end
       summary[:errors] = errors if errors.any?
       summary.compact
+    end
+
+    # The status the connection pages show (ProviderConnectionStatus): a
+    # session can expire while the stored status still says good.
+    def effective_status(item, latest_sync)
+      return item.effective_status(latest_sync: latest_sync) if item.respond_to?(:setup_token_update_required?) && item.respond_to?(:effective_status)
+      return "requires_update" if item.respond_to?(:needs_login?) && item.needs_login? == true
+
+      item.try(:status)
     end
 
     def manageable?(item, user)
