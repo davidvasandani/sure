@@ -1,0 +1,120 @@
+# Read-only health view of a family's provider connections (Plaid, SimpleFIN,
+# ...): when each last synced successfully, what its latest attempt said, and
+# whether it is stale. The MCP tools (get_sync_status) and the operator check
+# (`rails sure:sync_health`) both read it, so they cannot disagree.
+#
+# Health comes from the sync records, not the job queue: a sync that fails
+# inside its job leaves Sidekiq empty and healthy while no data arrives.
+class SyncHealth
+  STALE_AFTER = 48.hours
+  MAX_ERRORS = 10
+
+  Connection = Data.define(
+    :item, :id, :provider, :name, :status, :syncing, :last_success_at,
+    :last_attempt, :accounts_count, :stale
+  ) do
+    def hours_since_success(now = Time.current)
+      return nil unless last_success_at
+
+      ((now - last_success_at) / 1.hour).round(1)
+    end
+
+    def as_json(*)
+      {
+        id: id,
+        provider: provider,
+        name: name,
+        status: status,
+        syncing: syncing,
+        last_success_at: last_success_at&.iso8601,
+        hours_since_success: hours_since_success,
+        stale: stale,
+        last_attempt: last_attempt,
+        accounts_count: accounts_count
+      }
+    end
+  end
+
+  class << self
+    # Stale connections across every family: what the operator check pages on.
+    def stale_connections(now: Time.current, stale_after: STALE_AFTER)
+      Family::Syncer.syncable_item_associations.flat_map do |association|
+        Family.reflect_on_association(association).klass.syncable.includes(:family).map do |item|
+          connection_for(item, association, now:, stale_after:)
+        end
+      end.select(&:stale)
+    end
+
+    def connection_for(item, association, now: Time.current, stale_after: STALE_AFTER)
+      last_success = item.syncs.completed.ordered.first
+      latest = item.syncs.ordered.first
+      last_success_at = last_success&.completed_at || last_success&.updated_at
+      # A connection that has never synced is stale only once it is old enough
+      # to have had its first nightly run.
+      reference = last_success_at || item.created_at
+
+      Connection.new(
+        item: item,
+        id: item.id,
+        provider: association.to_s.delete_suffix("_items"),
+        name: item.try(:name).presence || item.try(:institution_name).presence || association.to_s.humanize,
+        status: item.try(:status),
+        syncing: item.syncing?,
+        last_success_at: last_success_at,
+        last_attempt: attempt_summary(latest),
+        accounts_count: accounts_count(item),
+        stale: reference < now - stale_after
+      )
+    end
+
+    def attempt_summary(sync)
+      return nil unless sync
+
+      summary = {
+        id: sync.id,
+        status: sync.status,
+        created_at: sync.created_at&.iso8601,
+        completed_at: sync.completed_at&.iso8601,
+        failed_at: sync.failed_at&.iso8601,
+        error: sync.error.presence
+      }
+      errors = Array(sync.sync_stats.is_a?(Hash) ? sync.sync_stats["errors"] : nil).first(MAX_ERRORS)
+      summary[:errors] = errors if errors.any?
+      summary.compact
+    end
+
+    private
+      def accounts_count(item)
+        accounts = item.try(:accounts)
+        accounts.respond_to?(:size) ? accounts.size : nil
+      end
+  end
+
+  attr_reader :family, :now, :stale_after
+
+  def initialize(family, now: Time.current, stale_after: STALE_AFTER)
+    @family = family
+    @now = now
+    @stale_after = stale_after
+  end
+
+  def connections
+    @connections ||= Family::Syncer.syncable_item_associations.flat_map do |association|
+      family.public_send(association).syncable.map do |item|
+        self.class.connection_for(item, association, now:, stale_after:)
+      end
+    end
+  end
+
+  def find_connection(id)
+    connections.find { |connection| connection.id.to_s == id.to_s }
+  end
+
+  def healthy?
+    connections.none?(&:stale)
+  end
+
+  def family_sync
+    self.class.attempt_summary(family.syncs.ordered.first)
+  end
+end
