@@ -17,6 +17,10 @@ class SyncHealth
   # worker restart); it no longer counts as running. Long enough for a
   # SimpleFIN import waiting out "not ready" answers.
   LIVE_SYNC_WINDOW = 30.minutes
+  # Providers whose data is pushed from a device when its owner chooses
+  # (FinanceKit uploads from iOS, foreground-only allowed): no cadence to
+  # expect, so they are listed but never stale.
+  CLIENT_PUSHED_ASSOCIATIONS = %i[financekit_items].freeze
 
   Connection = Data.define(
     :item, :id, :provider, :name, :status, :syncing, :last_success_at,
@@ -103,7 +107,8 @@ class SyncHealth
         accounts_count: accounts_count(item),
         # Eligible once it could sync, did sync, or ever tried to (a first
         # import that failed and then lost its session still counts).
-        stale: (syncable || last_success_at.present? || latest.present?) && reference < now - stale_after
+        stale: CLIENT_PUSHED_ASSOCIATIONS.exclude?(association.to_sym) &&
+          (syncable || last_success_at.present? || latest.present?) && reference < now - stale_after
       )
     end
 

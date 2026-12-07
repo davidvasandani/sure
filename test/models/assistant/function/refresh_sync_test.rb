@@ -54,6 +54,17 @@ class Assistant::Function::RefreshSyncTest < ActiveSupport::TestCase
     end
   end
 
+  test "a member's sync all waits for an import they cannot see, without naming it" do
+    @item.syncs.create!(status: "syncing", created_at: 10.minutes.ago)
+    member = User.find_by!(family: @family, role: "member")
+
+    result = Assistant::Function::RefreshSync.new(member).call({})
+
+    assert_equal "busy", result[:error]
+    assert_not_includes result[:message], "SimpleFIN"
+    assert_nil result[:sync_id]
+  end
+
   test "a provider without a connection id is refused" do
     assert_no_difference -> { Sync.count } do
       assert_equal "invalid_arguments", @fn.call({ "provider" => "plaid" })[:error]
