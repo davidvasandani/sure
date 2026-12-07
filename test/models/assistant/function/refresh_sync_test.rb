@@ -43,11 +43,14 @@ class Assistant::Function::RefreshSyncTest < ActiveSupport::TestCase
     end
   end
 
-  test "a family-wide refresh reuses a running connection import" do
+  test "a family-wide refresh waits for a running connection import" do
     running = @item.syncs.create!(status: "syncing", created_at: 20.minutes.ago)
 
     assert_no_difference -> { Sync.count } do
-      assert_equal running.id, @fn.call({})[:sync_id]
+      result = @fn.call({})
+
+      assert_equal "busy", result[:error]
+      assert_equal running.id, result[:sync_id]
     end
   end
 

@@ -59,11 +59,16 @@ class SyncHealth
     # Every connection not being deleted, including ones a provider's
     # `syncable` scope leaves out because they need reauthentication: those
     # have stopped importing and must still show up (and page).
+    # A connection the user ended (status "revoked", e.g. a replaced
+    # FinanceKit publisher) keeps its history but is not expected to sync.
     def listed_scope(relation)
-      return relation.active if relation.respond_to?(:active)
-      return relation.where(scheduled_for_deletion: false) if relation.column_names.include?("scheduled_for_deletion")
-
-      relation.all
+      scope =
+        if relation.respond_to?(:active) then relation.active
+        elsif relation.column_names.include?("scheduled_for_deletion") then relation.where(scheduled_for_deletion: false)
+        else relation.all
+        end
+      scope = scope.where.not(status: "revoked") if relation.column_names.include?("status")
+      scope
     end
 
     def live_syncs(relation)

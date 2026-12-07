@@ -75,11 +75,21 @@ class Assistant::Function::RefreshSync < Assistant::Function
 
       sync = item.sync_later
     else
-      # A family sync fans out to every connection, so any import still
-      # running (family-wide or one connection's) is reused rather than
-      # started twice.
-      if (live = live_sync(family) || live_connection_sync)
+      if (live = live_sync(family))
         return sync_result(live, "all connections", coalesced: true)
+      end
+
+      # A family sync fans out to every connection; while one connection's
+      # import is still running it would start that import twice. Say so
+      # rather than report one connection's sync as everyone's.
+      if (busy = live_connection_sync)
+        return {
+          success: false,
+          error: "busy",
+          message: "#{busy[:connection].provider} connection '#{busy[:connection].name}' is still syncing. " \
+            "Try again when it finishes, or refresh other connections one by one.",
+          sync_id: busy[:sync].id
+        }
       end
 
       # As the "Sync all" button does.
@@ -102,7 +112,10 @@ class Assistant::Function::RefreshSync < Assistant::Function
     end
 
     def live_connection_sync
-      SyncHealth.new(family, user: user).connections.filter_map { |c| live_sync(c.item) }.max_by(&:created_at)
+      SyncHealth.new(family, user: user).connections.filter_map do |connection|
+        sync = live_sync(connection.item)
+        { connection: connection, sync: sync } if sync
+      end.max_by { |entry| entry[:sync].created_at }
     end
 
     def sync_result(sync, label, coalesced:)
