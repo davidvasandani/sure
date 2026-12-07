@@ -5,6 +5,10 @@
 #
 # Health comes from the sync records, not the job queue: a sync that fails
 # inside its job leaves Sidekiq empty and healthy while no data arrives.
+#
+# With a user, only connections that user may manage are listed (the same
+# rule as the connector pages: ProviderItemOwnable#manageable_by?, admin-only
+# for providers without it). Without one (the operator check) all are.
 class SyncHealth
   STALE_AFTER = 48.hours
   MAX_ERRORS = 10
@@ -46,9 +50,12 @@ class SyncHealth
     end
 
     def connection_for(item, association, now: Time.current, stale_after: STALE_AFTER)
-      last_success = item.syncs.completed.ordered.first
+      # The newest completion, not the newest completed row by creation: syncs
+      # can overlap. Rows without completed_at (older data) fall back to
+      # updated_at.
+      completed = item.syncs.completed
+      last_success_at = completed.maximum(:completed_at) || completed.maximum(:updated_at)
       latest = item.syncs.ordered.first
-      last_success_at = last_success&.completed_at || last_success&.updated_at
       # A connection that has never synced is stale only once it is old enough
       # to have had its first nightly run.
       reference = last_success_at || item.created_at
@@ -83,6 +90,13 @@ class SyncHealth
       summary.compact
     end
 
+    def manageable?(item, user)
+      return true if user.nil?
+      return item.manageable_by?(user) if item.respond_to?(:manageable_by?)
+
+      user.admin?
+    end
+
     private
       def accounts_count(item)
         accounts = item.try(:accounts)
@@ -90,24 +104,36 @@ class SyncHealth
       end
   end
 
-  attr_reader :family, :now, :stale_after
+  attr_reader :family, :user, :now, :stale_after
 
-  def initialize(family, now: Time.current, stale_after: STALE_AFTER)
+  def initialize(family, user: nil, now: Time.current, stale_after: STALE_AFTER)
     @family = family
+    @user = user
     @now = now
     @stale_after = stale_after
   end
 
   def connections
     @connections ||= Family::Syncer.syncable_item_associations.flat_map do |association|
-      family.public_send(association).syncable.map do |item|
+      family.public_send(association).syncable.filter_map do |item|
+        next unless self.class.manageable?(item, user)
+
         self.class.connection_for(item, association, now:, stale_after:)
       end
     end
   end
 
-  def find_connection(id)
-    connections.find { |connection| connection.id.to_s == id.to_s }
+  # Ids are unique per provider table only, so a bare id can match more than
+  # one connection; callers pass the provider to disambiguate.
+  def matching_connections(id, provider: nil)
+    connections.select do |connection|
+      connection.id.to_s == id.to_s && (provider.blank? || connection.provider == provider.to_s)
+    end
+  end
+
+  def find_connection(id, provider: nil)
+    matches = matching_connections(id, provider:)
+    matches.first if matches.one?
   end
 
   def healthy?

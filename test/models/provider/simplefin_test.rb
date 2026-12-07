@@ -431,6 +431,44 @@ class Provider::SimplefinTest < ActiveSupport::TestCase
     @provider.get_accounts(@access_url)
   end
 
+  test "a not-ready redirect replays the original request, window included" do
+    @access_url = "https://user:secret@bridge.example.com/simplefin"
+    @provider.stubs(:sleep)
+    start = Date.new(2026, 11, 1)
+    original = "#{@access_url}/accounts?version=2&start-date=#{start.to_time.to_i}"
+    dropped = OpenStruct.new(code: 307, body: "", headers: { "location" => "/simplefin/accounts?version=2" })
+    sequence = sequence("replay")
+    Provider::Simplefin.expects(:get).with(original, anything).in_sequence(sequence).returns(dropped)
+    Provider::Simplefin.expects(:get).with(original, anything).in_sequence(sequence)
+      .returns(OpenStruct.new(code: 200, body: '{"accounts": []}'))
+
+    @provider.get_accounts(@access_url, start_date: start)
+  end
+
+  test "a redirect to another path on the bridge is refused" do
+    @access_url = "https://user:secret@bridge.example.com/simplefin"
+    Provider::Simplefin.expects(:get).once
+      .returns(OpenStruct.new(code: 307, body: "", headers: { "location" => "/simplefin/claim/abc" }))
+
+    error = assert_raises(Provider::Simplefin::SimplefinError) { @provider.get_accounts(@access_url) }
+
+    assert_equal :unexpected_redirect, error.error_type
+  end
+
+  test "server-error retries share the not-ready budget" do
+    @access_url = "https://user:secret@bridge.example.com/simplefin"
+    @provider.stubs(:sleep)
+    not_ready = OpenStruct.new(code: 307, body: "", headers: { "location" => "/simplefin/accounts?version=2" })
+    unavailable = OpenStruct.new(code: 503, message: "Service Unavailable", body: "")
+    # 1 request + 5 hops, a 503 retry, then nothing left to spend on hops.
+    responses = [ not_ready ] * 5 + [ unavailable, not_ready, OpenStruct.new(code: 200, body: '{"accounts": []}') ]
+    Provider::Simplefin.stubs(:get).returns(*responses)
+
+    error = assert_raises(Provider::Simplefin::SimplefinError) { @provider.get_accounts(@access_url) }
+
+    assert_equal :not_ready, error.error_type
+  end
+
   test "a redirect without a Location is an unexpected redirect" do
     Provider::Simplefin.expects(:get).once.returns(OpenStruct.new(code: 307, body: "", headers: {}))
 

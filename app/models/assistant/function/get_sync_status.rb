@@ -16,6 +16,8 @@ class Assistant::Function::GetSyncStatus < Assistant::Function
         been no successful sync for more than `stale_after_hours`.
         `healthy` is false when any connection is stale.
 
+        Only connections the user may manage are listed.
+
         Use the connection `id` with refresh_sync to queue a new sync.
       INSTRUCTIONS
     end
@@ -30,7 +32,7 @@ class Assistant::Function::GetSyncStatus < Assistant::Function
   end
 
   def call(_params = {})
-    health = SyncHealth.new(family)
+    health = SyncHealth.new(family, user: user)
 
     {
       as_of: Time.current.iso8601,

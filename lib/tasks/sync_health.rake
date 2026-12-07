@@ -9,12 +9,14 @@ namespace :sure do
       next
     end
 
+    # The failure notifier forwards this unit's journal tail to the alert
+    # topic, so print ids and statuses only: no connection or account names,
+    # no provider error text. get_sync_status has the details.
     stale.each do |c|
       last = c.last_success_at ? "#{c.last_success_at.iso8601} (#{c.hours_since_success}h ago)" : "never"
       attempt = c.last_attempt || {}
-      puts "sync_health: STALE #{c.provider} '#{c.name}' (#{c.id}, family #{c.item.family_id}): " \
-        "last success #{last}; latest attempt #{attempt[:status] || 'none'} #{attempt[:created_at]} " \
-        "#{attempt[:error].to_s.truncate(200)}".strip
+      puts "sync_health: STALE #{c.provider} connection #{c.id}: last success #{last}; " \
+        "latest attempt #{attempt[:status] || 'none'} #{attempt[:created_at]}".strip
     end
     exit 1
   end

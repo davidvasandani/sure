@@ -53,6 +53,34 @@ class Assistant::Function::RefreshSyncTest < ActiveSupport::TestCase
     end
   end
 
+  test "a member cannot refresh an admin-only connection" do
+    member = User.find_by!(family: @family, role: "member")
+
+    result = Assistant::Function::RefreshSync.new(member).call({ "connection_id" => @item.id })
+
+    assert_equal "not_found", result[:error]
+  end
+
+  test "a Plaid connection is asked to refresh from the bank first" do
+    plaid = plaid_items(:one)
+    PlaidItem.any_instance.expects(:request_transactions_refresh_later).once
+
+    result = @fn.call({ "connection_id" => plaid.id, "provider" => "plaid" })
+    assert result[:success], result.inspect
+  end
+
+  test "an id shared by two providers needs the provider" do
+    plaid = plaid_items(:one)
+    clash = SimplefinItem.create!(id: plaid.id, family: @family, name: "Same id", access_url: "https://example.com/x")
+
+    result = @fn.call({ "connection_id" => clash.id })
+    assert_equal "ambiguous", result[:error]
+
+    assert_difference -> { clash.syncs.count }, 1 do
+      assert @fn.call({ "connection_id" => clash.id, "provider" => "simplefin" })[:success]
+    end
+  end
+
   test "is not offered to guests" do
     guest = User.find_by!(role: "guest")
 

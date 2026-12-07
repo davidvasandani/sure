@@ -37,4 +37,12 @@ class Assistant::Function::GetSyncStatusTest < ActiveSupport::TestCase
 
     assert_equal true, @fn.call({})[:healthy]
   end
+
+  test "lists only connections the user may manage" do
+    member = User.find_by!(family: @family, role: "member")
+
+    ids = Assistant::Function::GetSyncStatus.new(member).call({})[:connections].map { |c| c[:id] }
+
+    assert_not_includes ids, @item.id
+  end
 end

@@ -136,8 +136,11 @@ class Provider::Simplefin
     # The stored access URL came from the bridge; re-check it on every request.
     # Response handling happens inside the retry block so transient 5xx
     # responses are re-attempted, not just network-layer failures.
+    # One "not ready" budget for the whole fetch: a network or 5xx retry must
+    # not start a fresh run of hops (each one is a request against the quota).
+    not_ready_hops = { remaining: NOT_READY_MAX_HOPS }
     with_retries("GET /accounts") do |attempt|
-      response = get_following_not_ready(accounts_url, access_url, attempt: attempt)
+      response = get_following_not_ready(accounts_url, access_url, attempt: attempt, budget: not_ready_hops)
 
       case response.code
       when 200
@@ -191,53 +194,49 @@ class Provider::Simplefin
 
   private
     # GETs url, following the Bridge's "not ready yet" redirects (see
-    # NOT_READY_REDIRECT_CODES). A hop is followed only when its Location
-    # resolves to the access URL's own scheme, host and port; it is requested
-    # with the access URL's credentials (never ones from the Location) and
-    # through guarded_request_options, so the address check and pinning apply
-    # to every hop. Returns the last response; a redirect still pending after
-    # NOT_READY_MAX_HOPS is returned as is for the caller to report.
-    def get_following_not_ready(url, access_url, attempt: 0)
+    # NOT_READY_REDIRECT_CODES). A redirect is honoured only when its Location
+    # resolves to the same origin and path as the request, and what is sent
+    # again is the original request: the original query (so the date window
+    # cannot be dropped or changed by the redirect), the stored access URL's
+    # credentials (never ones from the Location), and guarded_request_options,
+    # so the address check and pinning apply to every hop. Hops come out of
+    # `budget`, shared by every attempt of one fetch. Returns the last
+    # response; one still redirecting when the budget runs out is returned
+    # for the caller to report.
+    def get_following_not_ready(url, access_url, attempt: 0, budget: { remaining: NOT_READY_MAX_HOPS })
       response = self.class.get(url, **guarded_request_options(access_url, attempt: attempt))
 
-      NOT_READY_MAX_HOPS.times do |hop|
-        break unless NOT_READY_REDIRECT_CODES.include?(response.code)
-
-        next_url = not_ready_redirect_target(url, access_url, response)
+      while NOT_READY_REDIRECT_CODES.include?(response.code) && budget[:remaining].positive?
+        ensure_not_ready_redirect!(url, response)
+        budget[:remaining] -= 1
         wait = not_ready_wait(response)
-        Rails.logger.info "SimpleFin API: response not ready (HTTP #{response.code}), asking again in #{wait}s (#{hop + 1}/#{NOT_READY_MAX_HOPS})"
+        Rails.logger.info "SimpleFin API: response not ready (HTTP #{response.code}), asking again in #{wait}s " \
+          "(#{NOT_READY_MAX_HOPS - budget[:remaining]}/#{NOT_READY_MAX_HOPS})"
         sleep(wait)
-        url = next_url
         response = self.class.get(url, **guarded_request_options(access_url, attempt: attempt))
       end
 
       response
     end
 
-    def not_ready_redirect_target(current_url, access_url, response)
+    def ensure_not_ready_redirect!(request_url, response)
       location = response.headers && response.headers["location"]
       if location.blank?
         raise SimplefinError.new("SimpleFIN answered HTTP #{response.code} without a Location", :unexpected_redirect)
       end
 
-      access = URI.parse(access_url.to_s)
-      current = URI.parse(current_url.to_s)
-      current.user = nil
-      current.password = nil
-      target = URI.join(current.to_s, location.to_s.strip)
+      request = URI.parse(request_url.to_s)
+      base = request.dup
+      base.user = nil
+      base.password = nil
+      target = URI.join(base.to_s, location.to_s.strip)
 
-      unless target.is_a?(URI::HTTP) && target.scheme == access.scheme &&
-          target.host.to_s.casecmp?(access.host.to_s) && target.port == access.port
-        Rails.logger.warn "SimpleFin API: refusing a redirect to another origin (#{target.scheme}://#{target.host}:#{target.port})"
+      same_origin = target.is_a?(URI::HTTP) && target.scheme == request.scheme &&
+        target.host.to_s.casecmp?(request.host.to_s) && target.port == request.port
+      unless same_origin && target.path == request.path
+        Rails.logger.warn "SimpleFin API: refusing a redirect away from the request (#{target.scheme}://#{target.host}:#{target.port})"
         raise SimplefinError.new("SimpleFIN redirected to another address; not following it", :unexpected_redirect)
       end
-
-      # Credentials only ever come from the stored access URL.
-      next_uri = access.dup
-      next_uri.path = target.path
-      next_uri.query = target.query
-      next_uri.fragment = nil
-      next_uri.to_s
     rescue URI::Error
       raise SimplefinError.new("SimpleFIN answered with an invalid redirect", :unexpected_redirect)
     end
