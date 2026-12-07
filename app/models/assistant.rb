@@ -41,6 +41,7 @@ module Assistant
   # alike). PreviewRule writes nothing, but it issues the token ApplyRule needs,
   # and the web blocks guests from a rule's confirmation page too.
   FAMILY_CONFIG_FUNCTION_CLASSES = [
+    Function::RefreshSync,
     Function::CreateTag,
     Function::UpdateTag,
     Function::CreateCategory,
@@ -92,6 +93,8 @@ module Assistant
         Function::GetRecurringTransactions,
         Function::GetUncategorizedTransactions,
         Function::GetAccounts,
+        Function::GetSyncStatus,
+        Function::RefreshSync,
         Function::GetHoldings,
         Function::GetBalanceSheet,
         Function::GetIncomeStatement,

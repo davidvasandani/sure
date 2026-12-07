@@ -16,6 +16,21 @@ class Provider::Simplefin
   INITIAL_RETRY_DELAY = 2 # seconds
   MAX_RETRY_DELAY = 30 # seconds
 
+  # Since November 2026 the Bridge answers a request it is still preparing
+  # with a 307 back to the same URL ("Response not ready yet.") after holding
+  # it for about 45 seconds; asking again returns the prepared response
+  # (we-promise/sure#5221). Follow that, and only that: same origin, a few
+  # hops, a short wait between them. Every hop counts against the Bridge's
+  # daily request guidance (about 24), so the budget stays small.
+  NOT_READY_REDIRECT_CODES = [ 307, 308 ].freeze
+  NOT_READY_MAX_HOPS = 5
+  # Across every request one provider instance makes (one sync: discovery
+  # plus each history window), so a slow bridge cannot turn a backfill into
+  # dozens of requests.
+  NOT_READY_HOPS_PER_INSTANCE = 6
+  NOT_READY_DEFAULT_WAIT = 5 # seconds
+  NOT_READY_MAX_WAIT = 30 # seconds
+
   # Errors that are safe to retry (transient network issues)
   RETRYABLE_ERRORS = [
     SocketError,
@@ -125,8 +140,12 @@ class Provider::Simplefin
     # The stored access URL came from the bridge; re-check it on every request.
     # Response handling happens inside the retry block so transient 5xx
     # responses are re-attempted, not just network-layer failures.
+    # One "not ready" budget for the whole fetch: a network or 5xx retry must
+    # not start a fresh run of hops (each one is a request against the quota).
+    @not_ready_hops_left = NOT_READY_HOPS_PER_INSTANCE if @not_ready_hops_left.nil?
+    not_ready_hops = { remaining: [ NOT_READY_MAX_HOPS, @not_ready_hops_left ].min }
     with_retries("GET /accounts") do |attempt|
-      response = self.class.get(accounts_url, **guarded_request_options(access_url, attempt: attempt))
+      response = get_following_not_ready(accounts_url, access_url, attempt: attempt, budget: not_ready_hops)
 
       case response.code
       when 200
@@ -144,6 +163,12 @@ class Provider::Simplefin
       when 500..599
         Rails.logger.error "SimpleFin API: Server error - Code: #{response.code}, Body: #{response.body}"
         raise SimplefinError.new("SimpleFin server error (#{response.code}). Please try again later.", :server_error)
+      when *NOT_READY_REDIRECT_CODES
+        Rails.logger.warn "SimpleFin API: still not ready after the redirect budget"
+        raise SimplefinError.new(
+          "SimpleFIN is still preparing your data (it kept asking to retry). Try syncing again in a few minutes.",
+          :not_ready
+        )
       else
         Rails.logger.error "SimpleFin API: Unexpected response - Code: #{response.code}, Body: #{response.body}"
         raise SimplefinError.new("Failed to fetch accounts: #{response.code} #{response.message}", :fetch_failed)
@@ -173,6 +198,63 @@ class Provider::Simplefin
   end
 
   private
+    # GETs url, following the Bridge's "not ready yet" redirects (see
+    # NOT_READY_REDIRECT_CODES). A redirect is honoured only when its Location
+    # resolves to the same origin and path as the request, and what is sent
+    # again is the original request: the original query (so the date window
+    # cannot be dropped or changed by the redirect), the stored access URL's
+    # credentials (never ones from the Location), and guarded_request_options,
+    # so the address check and pinning apply to every hop. Hops come out of
+    # `budget`, shared by every attempt of one fetch. Returns the last
+    # response; one still redirecting when the budget runs out is returned
+    # for the caller to report.
+    def get_following_not_ready(url, access_url, attempt: 0, budget: { remaining: NOT_READY_MAX_HOPS })
+      response = self.class.get(url, **guarded_request_options(access_url, attempt: attempt))
+
+      while NOT_READY_REDIRECT_CODES.include?(response.code) && budget[:remaining].positive?
+        ensure_not_ready_redirect!(url, response)
+        budget[:remaining] -= 1
+        @not_ready_hops_left -= 1 unless @not_ready_hops_left.nil?
+        wait = not_ready_wait(response)
+        Rails.logger.info "SimpleFin API: response not ready (HTTP #{response.code}), asking again in #{wait}s " \
+          "(#{NOT_READY_MAX_HOPS - budget[:remaining]}/#{NOT_READY_MAX_HOPS})"
+        sleep(wait)
+        response = self.class.get(url, **guarded_request_options(access_url, attempt: attempt))
+      end
+
+      response
+    end
+
+    def ensure_not_ready_redirect!(request_url, response)
+      location = response.headers && response.headers["location"]
+      if location.blank?
+        raise SimplefinError.new("SimpleFIN answered HTTP #{response.code} without a Location", :unexpected_redirect)
+      end
+
+      request = URI.parse(request_url.to_s)
+      base = request.dup
+      base.user = nil
+      base.password = nil
+      target = URI.join(base.to_s, location.to_s.strip)
+
+      same_origin = target.is_a?(URI::HTTP) && target.scheme == request.scheme &&
+        target.host.to_s.casecmp?(request.host.to_s) && target.port == request.port
+      unless same_origin && target.path == request.path
+        Rails.logger.warn "SimpleFin API: refusing a redirect away from the request (#{target.scheme}://#{target.host}:#{target.port})"
+        raise SimplefinError.new("SimpleFIN redirected to another address; not following it", :unexpected_redirect)
+      end
+    rescue URI::Error
+      raise SimplefinError.new("SimpleFIN answered with an invalid redirect", :unexpected_redirect)
+    end
+
+    def not_ready_wait(response)
+      value = response.headers && response.headers["retry-after"]
+      seconds = Integer(value.to_s.strip, 10) if value.to_s.strip.match?(/\A\d+\z/)
+      return NOT_READY_DEFAULT_WAIT unless seconds
+
+      seconds.clamp(1, NOT_READY_MAX_WAIT)
+    end
+
     # Checks the URL, then pins the connection to one of the checked
     # addresses; each retry moves on to the next one, like the resolver
     # fallback of an unpinned connection. No redirects: a redirect target
