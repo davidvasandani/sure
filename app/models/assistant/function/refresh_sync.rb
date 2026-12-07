@@ -42,6 +42,12 @@ class Assistant::Function::RefreshSync < Assistant::Function
   end
 
   def call(params = {})
+    unknown = params.keys.map(&:to_s) - %w[connection_id provider]
+    if unknown.any?
+      # A misspelled key must not fall through to a family-wide sync.
+      return { success: false, error: "invalid_arguments", message: "Unknown argument(s): #{unknown.join(', ')}" }
+    end
+
     connection_id = params["connection_id"].presence
     if connection_id.nil? && (params.key?("connection_id") || params["provider"].present?)
       return { success: false, error: "invalid_arguments", message: "Pass a connection_id (with its provider), or neither to sync everything" }
