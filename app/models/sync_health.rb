@@ -86,12 +86,17 @@ class SyncHealth
       # The newest completion, not the newest completed row by creation: syncs
       # can overlap. Rows without completed_at (older data) fall back to
       # updated_at.
-      # A balances-only run (SimpleFIN marks it in sync_stats) imports no
-      # transactions, so it is not a success for freshness; it still shows up
-      # as the latest attempt. sync_stats is JSON in a text column, written by
-      # Ruby's JSON (no whitespace).
+      linked_accounts = accounts_count(item)
+      # Once accounts are linked, a balances-only run (SimpleFIN marks it in
+      # sync_stats) imports no transactions, so it is not a success for
+      # freshness; it still shows up as the latest attempt. With nothing
+      # linked, balances-only discovery is the whole sync and does count.
+      # sync_stats is JSON in a text column, written by Ruby's JSON (no
+      # whitespace).
       completed = item.syncs.completed
-        .where("syncs.sync_stats IS NULL OR syncs.sync_stats NOT LIKE ?", '%"balances_only":true%')
+      if linked_accounts.to_i.positive?
+        completed = completed.where("syncs.sync_stats IS NULL OR syncs.sync_stats NOT LIKE ?", '%"balances_only":true%')
+      end
       last_success_at = completed.maximum(:completed_at) || completed.maximum(:updated_at)
       latest = item.syncs.ordered.first
       # A connection that has never synced is stale only once it is old enough
@@ -109,7 +114,7 @@ class SyncHealth
         syncing: live_syncs(item.syncs).exists?,
         last_success_at: last_success_at,
         last_attempt: attempt_summary(latest),
-        accounts_count: accounts_count(item),
+        accounts_count: linked_accounts,
         # Eligible once it could sync, did sync, or ever tried to (a first
         # import that failed and then lost its session still counts).
         stale: CLIENT_PUSHED_ASSOCIATIONS.exclude?(association.to_sym) &&

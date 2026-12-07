@@ -86,7 +86,14 @@ class SyncHealthTest < ActiveSupport::TestCase
     assert_not SyncHealth.new(@family).find_connection(@item.id).syncing
   end
 
-  test "a balances-only run is not a success" do
+  test "with nothing linked, balances-only discovery is a success" do
+    @item.syncs.create!(status: "completed", completed_at: 1.hour.ago, created_at: 1.hour.ago, sync_stats: { "balances_only" => true })
+
+    assert_not SyncHealth.new(@family).find_connection(@item.id).stale
+  end
+
+  test "with accounts linked, a balances-only run is not a success" do
+    SimplefinItem.any_instance.stubs(:accounts).returns([ Account.first ])
     @item.syncs.create!(status: "completed", completed_at: 1.hour.ago, created_at: 1.hour.ago, sync_stats: { "balances_only" => true })
 
     connection = SyncHealth.new(@family).find_connection(@item.id)
