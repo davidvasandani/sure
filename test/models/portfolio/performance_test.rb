@@ -169,6 +169,181 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     assert_empty result.index_series
   end
 
+  # The account and the family are both USD, so only the balance's own mark
+  # says a holding in it was valued at 1:1 for want of a rate.
+  test "every ratio is withheld when a balance was built from a holding at 1:1" do
+    ordinary = create_portfolio_account(family: @family)
+    [ [ @account, true ], [ ordinary, false ] ].each do |account, at_parity|
+      lay_balance account: account, date: @day_one, opening: 1_000, closing: 1_000
+      lay_balance account: account, date: @day_two, opening: 1_000, closing: 1_100, market_flow: 100,
+                  holdings_valued_at_parity: at_parity
+    end
+
+    flagged = performance(account_ids: [ @account.id ])
+    unflagged = performance(account_ids: [ ordinary.id ])
+
+    assert flagged.rate_missing?
+    assert_nil flagged.twr
+    assert_not unflagged.rate_missing?, "the same balances without the mark"
+    assert_in_delta 0.1, unflagged.twr.to_f, 0.000001
+  end
+
+  # A caller that builds a Performance only to read index_series must not pay
+  # for income. Income carries a by-security read of its own, so if it rode
+  # along in the shared metrics every such caller would run it for a figure it
+  # never shows.
+  test "income is computed only when it is asked for" do
+    build_textbook_case
+    subject = performance
+
+    metric_queries = capture_sql_queries { subject.index_series }
+    income_queries = capture_sql_queries { subject.income }
+
+    assert_empty metric_queries.grep(/AS security_id/), "reading a return must not run the by-security query"
+    assert_equal 1, income_queries.grep(/AS security_id/).size, "asking for income runs it once"
+    assert_equal 1, income_queries.grep(/AS value_close/).size,
+                 "beside one read of the daily rows of its own, so the total and the attribution are one snapshot"
+  end
+
+  # The same withholding for the fee ratio. Fees and income are money and are
+  # still reported (see Portfolio::Drivers), but a ratio over a value some of
+  # which could not be converted is a percentage of the wrong number.
+  #
+  # Mixed currencies on purpose: with only the EUR account nothing converts, the
+  # average value is zero and the ratio is nil for that reason and not this one.
+  # Here the USD account gives it a perfectly good denominator, which is the case
+  # where a ratio over only the currencies that converted would be shown.
+  test "the fee ratio is withheld when an exchange rate is missing" do
+    eur = eur_account_with_fee
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 995, cash_flow: -5
+    fee_entry account: @account, date: @day_two, amount: 5
+
+    result = performance(account_ids: [ eur.id, @account.id ])
+
+    assert result.rate_missing?
+    assert result.income[:average_value].positive?, "the USD account is a real denominator"
+    assert_equal BigDecimal(5), result.income[:fees], "the fees themselves are still reported"
+    assert_nil result.income[:fee_ratio]
+  end
+
+  # The control for the test above: with the rates present the same fixture has
+  # a ratio, so a nil there is the withholding and not an empty fixture.
+  test "the fee ratio is reported when the rates are present" do
+    eur = eur_account_with_fee
+    set_rate from: "EUR", to: "USD", date: @day_one, rate: 1.0
+    set_rate from: "EUR", to: "USD", date: @day_two, rate: 1.0
+
+    result = performance(account_ids: [ eur.id ])
+
+    assert_not result.rate_missing?
+    assert_in_delta 10 / 995.0, result.income[:fee_ratio].to_f, 0.000001
+  end
+
+  # A rate stored after an instance read its returns: the rows it read are not
+  # cached under the key a later instance reads, which computes the income
+  # from rows that have the rate. The instance's own income is read at its
+  # miss too, so it has the rate -- data newer than its key, never older.
+  test "an income read after a rate is stored is not cached under the newer key" do
+    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
+    eur = eur_account_with_fee
+    earlier = performance(account_ids: [ eur.id ])
+
+    assert_nil earlier.twr, "precondition: the returns were read with no rate"
+
+    travel 1.minute do
+      set_rate from: "EUR", to: "USD", date: @day_one, rate: 1.0
+      set_rate from: "EUR", to: "USD", date: @day_two, rate: 1.0
+    end
+
+    assert_in_delta 10 / 995.0, earlier.income[:fee_ratio].to_f, 0.000001, "read at the miss, not from the returns' rows"
+    later = performance(account_ids: [ eur.id ])
+    assert_in_delta 10 / 995.0, later.income[:fee_ratio].to_f, 0.000001
+    warm = performance(account_ids: [ eur.id ])
+    warm.expects(:income_metrics).never
+    assert_in_delta 10 / 995.0, warm.income[:fee_ratio].to_f, 0.000001, "the newer key's cached entry is the income with the rate"
+  end
+
+  # Rows read through #daily_returns before the key was taken can predate it.
+  # The income entry, like the metrics, is computed from rows built for its
+  # own key, not from those.
+  test "the income is computed from rows built for its key, not ones read earlier" do
+    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
+    eur = eur_account_with_fee
+    result = performance(account_ids: [ eur.id ])
+
+    assert result.daily_returns.rate_missing?, "precondition: the rows were read with no rate"
+
+    travel 1.minute do
+      set_rate from: "EUR", to: "USD", date: @day_one, rate: 1.0
+      set_rate from: "EUR", to: "USD", date: @day_two, rate: 1.0
+    end
+
+    assert_in_delta 10 / 995.0, result.income[:fee_ratio].to_f, 0.000001
+    warm = performance(account_ids: [ eur.id ])
+    warm.expects(:income_metrics).never
+    assert_in_delta 10 / 995.0, warm.income[:fee_ratio].to_f, 0.000001, "a later instance reads the cached entry, which has the rate"
+  end
+
+  # A dividend booked after this instance read its returns, with no sync to
+  # move the key: the income's total and its attribution have to come from one
+  # read, or the cached entry pairs a total without the dividend with an
+  # attribution that has it, and says -10 of the income named no security.
+  test "the income's total and its attribution come from one read of the data" do
+    Rails.stubs(:cache).returns(ActiveSupport::Cache::MemoryStore.new)
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 1_000
+    result = performance
+    result.twr
+
+    income_trade account: @account, date: @day_two, amount: 10
+    income = result.income
+    by_security = Portfolio::IncomeBySecurity.new(amounts: income[:by_security], total: income[:total])
+
+    assert_equal BigDecimal(10), by_security.amount_for(security_under_test)
+    assert_equal BigDecimal(0), by_security.unattributed, "the total and the attribution read the same entries"
+  end
+
+  # The income does not reuse the series the returns read, even under one
+  # key and with nothing changed: its total and its attribution have to be
+  # read together, and the query cache would hand back the returns' rows.
+  test "the income after the returns reads the series again" do
+    eur = eur_account_with_fee
+    set_rate from: "EUR", to: "USD", date: @day_one, rate: 1.0
+    set_rate from: "EUR", to: "USD", date: @day_two, rate: 1.0
+    result = performance(account_ids: [ eur.id ])
+
+    queries = capture_sql_queries do
+      result.twr
+      result.income
+    end
+
+    assert_equal 2, queries.count { |sql| sql.include?("balances_by_date") }
+  end
+
+  # #income is its own cache entry so that asking for it does not pay for the
+  # returns, and that has to hold on a cold instance too. It needs one fact the
+  # returns also use -- whether a rate is missing -- and reading that from the
+  # metrics ran the whole of #compute first: eligibility, the drivers and an
+  # XIRR solve, none of which the income reads. The fee ratio is still withheld
+  # here, so the flag is read; it is read from the daily returns.
+  test "reading the income alone computes none of the returns" do
+    eur = eur_account_with_fee
+    lay_balance account: @account, date: @day_one, opening: 1_000, closing: 1_000
+    lay_balance account: @account, date: @day_two, opening: 1_000, closing: 995, cash_flow: -5
+    fee_entry account: @account, date: @day_two, amount: 5
+    result = performance(account_ids: [ eur.id, @account.id ])
+
+    result.expects(:compute).never
+    Portfolio::ReturnScope.expects(:resolve_all).never
+    Portfolio::Xirr.expects(:new).never
+
+    income = result.income
+
+    assert_equal BigDecimal(5), income[:fees], "the USD fee converts; the EUR one has no rate"
+    assert_nil income[:fee_ratio], "the missing rate still withholds the ratio"
+  end
+
   # Regression: the key was built from family, user, accounts and period only,
   # so two instances whose rows genuinely differ shared one cache entry and
   # whichever ran first decided what both saw.
@@ -745,6 +920,10 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
     assert_includes warm.cache_key, "_#{Portfolio::Performance::CACHE_VERSION}_"
     refute_equal "v7", Portfolio::Performance::CACHE_VERSION, "v7 entries were cached without the flag"
     refute_equal "v8", Portfolio::Performance::CACHE_VERSION, "v8 entries were cached before family scoping and the one-day TWR change"
+    refute_equal "v9", Portfolio::Performance::CACHE_VERSION, "v9 drivers left a trade's commission in market"
+    refute_equal "v10", Portfolio::Performance::CACHE_VERSION, "v10 entries predate income by security, so their income has no by_security"
+    refute_equal "v11", Portfolio::Performance::CACHE_VERSION, "v11 entries converted a foreign journal in one step"
+    refute_equal "v12", Portfolio::Performance::CACHE_VERSION, "v12 entries read a transfer leg with a pending counterpart as internal"
   end
 
   # End to end, with nothing set by hand between the layers. Every other
@@ -947,6 +1126,16 @@ class Portfolio::PerformanceTest < ActiveSupport::TestCase
         Portfolio::Xirr::Flow.new(date: ambiguous_end_date, amount: BigDecimal(-500)),
         Portfolio::Xirr::Flow.new(date: ambiguous_end_date + 1, amount: BigDecimal(710))
       ]
+    end
+
+    # 1,000 EUR, then a 10 EUR fee: closing values 1,000 and 990, so the mean is
+    # 995 and the ratio 10 / 995. No exchange rate is stored.
+    def eur_account_with_fee
+      eur = create_portfolio_account(family: @family, currency: "EUR")
+      fee_entry account: eur, date: @day_two, amount: 10
+      lay_balance account: eur, date: @day_one, opening: 1_000, closing: 1_000
+      lay_balance account: eur, date: @day_two, opening: 1_000, closing: 990, cash_flow: -10
+      eur
     end
 
     def build_valuation_tracked_account
