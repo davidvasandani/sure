@@ -485,6 +485,110 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     assert_in_delta 3980, trend.previous.amount, 0.001
   end
 
+  # ------------------------------ period return: unconvertible accounts
+
+  # ExchangeRate.rate_sql leaves an unconvertible row out on its own, but row
+  # by row. The two legs read different rows, so an account is left out of
+  # both or neither, and the count says how many were left out.
+  test "an account whose in-period rows have no rate is left out of both legs" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    usd = create_investment_account(balance: 10_500)
+    switched = create_investment_account(balance: 5000)
+    usd.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 0)
+    usd.balances.create!(date: period.date_range.end, balance: 10_500,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 500)
+    # Start value in the family currency, flows after a switch to a currency
+    # with no rate anywhere.
+    switched.balances.create!(date: period.date_range.begin - 1.day, balance: 4000,
+                              currency: "USD", start_non_cash_balance: 4000, net_market_flows: 0)
+    switched.balances.create!(date: period.date_range.end, balance: 4000,
+                              currency: "EUR", start_non_cash_balance: 4000, net_market_flows: 300)
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 10_000, trend.previous.amount, "the start value stayed while its flows were dropped"
+    assert_equal 10_500, trend.current.amount
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  test "an account whose start value has no rate is left out of both legs" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    usd = create_investment_account(balance: 10_500)
+    switched = create_investment_account(balance: 5000)
+    usd.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 0)
+    usd.balances.create!(date: period.date_range.end, balance: 10_500,
+                         currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 500)
+    switched.balances.create!(date: period.date_range.begin - 1.day, balance: 4000,
+                              currency: "EUR", start_non_cash_balance: 4000, net_market_flows: 0)
+    switched.balances.create!(date: period.date_range.end, balance: 4000,
+                              currency: "USD", start_non_cash_balance: 4000, net_market_flows: 300)
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 10_000, trend.previous.amount
+    assert_equal 10_500, trend.current.amount, "the flows stayed while their start value was dropped"
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  test "an account whose currency has no rate at all is counted as left out" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    usd = create_investment_account(balance: 10_500)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+    [ [ usd, "USD" ], [ eur, "EUR" ] ].each do |account, currency|
+      account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 0)
+      account.balances.create!(date: period.date_range.end, balance: 10_500,
+                               currency: currency, start_non_cash_balance: 10_000, net_market_flows: 500)
+    end
+    # A rate from EUR to another currency does not convert it into USD.
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "AUD", date: period.date_range.begin, rate: 9)
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert_equal 10_000, trend.previous.amount
+    assert_equal 10_500, trend.current.amount
+    assert_equal 1, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  test "an account whose currency has a rate is converted and not counted" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    eur = create_investment_account(balance: 5000, currency: "EUR")
+    eur.balances.create!(date: period.date_range.begin - 1.day, balance: 1000,
+                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 0)
+    eur.balances.create!(date: period.date_range.end, balance: 1100,
+                         currency: "EUR", start_non_cash_balance: 1000, net_market_flows: 100)
+    ExchangeRate.create!(from_currency: "EUR", to_currency: "USD", date: period.date_range.begin - 30, rate: 2)
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert trend, "the account was left out although its currency has a rate"
+    assert_equal 2000, trend.previous.amount
+    assert_equal 2200, trend.current.amount
+    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
+  end
+
+  # Only the rows the two legs read decide it: an older row in a currency
+  # with no rate changes nothing in this period's figure.
+  test "an unconvertible row before the start value does not leave the account out" do
+    period = Period.custom(start_date: Date.current.beginning_of_month, end_date: Date.current)
+    account = create_investment_account(balance: 10_500)
+    account.balances.create!(date: period.date_range.begin - 60.days, balance: 3000,
+                             currency: "EUR", start_non_cash_balance: 3000, net_market_flows: 0)
+    account.balances.create!(date: period.date_range.begin - 1.day, balance: 10_000,
+                             currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 0)
+    account.balances.create!(date: period.date_range.end, balance: 10_500,
+                             currency: "USD", start_non_cash_balance: 10_000, net_market_flows: 500)
+
+    trend = @statement.period_return_trend(period: period)
+
+    assert trend, "the account was left out for a row neither leg reads"
+    assert_equal 10_000, trend.previous.amount
+    assert_equal 10_500, trend.current.amount
+    assert_equal 0, @statement.period_return_unconvertible_count(period: period)
+  end
+
   test "period_return_trend returns nil when no balance data in period" do
     period = Period.custom(start_date: 10.years.ago.to_date, end_date: 9.years.ago.to_date)
     assert_nil @statement.period_return_trend(period: period)
@@ -1361,6 +1465,99 @@ class InvestmentStatementTest < ActiveSupport::TestCase
     account_queries = queries.grep(/FROM "accounts"/)
     assert_equal 1, account_queries.size,
       "the investment_accounts lookup backing current_holdings should only run once, even for the empty case"
+  end
+
+  # A family whose month starts on the 15th: on 20 March its month runs from
+  # 15 March, not 1 March. The two portfolio entry points must default to that
+  # month, as the period picker does.
+  test "performance and return_scopes default to the family's custom month" do
+    @family.update!(month_start_day: 15)
+    account = create_investment_account(balance: 1000)
+
+    travel_to Date.new(2026, 3, 20) do
+      expected = Period.current_month_for(@family)
+      assert_equal Date.new(2026, 3, 15), expected.start_date, "the fixture must use a custom month, or this proves nothing"
+
+      assert_equal expected.start_date, @statement.performance.period.start_date
+      assert_equal expected.start_date, @statement.return_scopes.fetch(account.id).period.start_date
+    end
+  end
+
+  # Documented as keyed by account id; callers look scopes up by id.
+  test "return_scopes is keyed by account id" do
+    account = create_investment_account(balance: 1000)
+
+    scopes = @statement.return_scopes(period: Period.last_30_days)
+
+    assert_equal [ account.id ], scopes.keys
+    assert_instance_of Portfolio::ReturnScope, scopes.fetch(account.id)
+  end
+
+  # The per-account scopes must be resolved over the same days as the
+  # aggregate, which stops reading a disabled account at its cut-off. Without
+  # the cut-off the scope would count the rows after it too.
+  test "return_scopes counts a disabled account's balance days only up to its cut-off" do
+    account = create_investment_account(balance: 1000)
+    (1..6).each { |days_ago| create_balance(account, date: days_ago.days.ago.to_date, amount: 1000) }
+    account.update!(status: "disabled", disabled_at: 3.days.ago)
+    period = Period.last_30_days
+    cutoff = 4.days.ago.to_date
+
+    uncut = Portfolio::ReturnScope.new(account: account, period: period).balance_days
+    scope = @statement.return_scopes(period: period).fetch(account.id)
+
+    assert_equal 6, uncut, "the fixture must hold rows on both sides of the cut-off"
+    assert_equal account.balances.where(date: period.start_date..cutoff).count, scope.balance_days
+    assert_operator scope.balance_days, :<, uncut
+  end
+
+  # The aggregate return reads the same cut-off: a disabled account's value
+  # after its cut-off date is not part of the series the return chains, and
+  # its value up to that date still is.
+  test "performance reads a disabled account up to its cut-off and no further" do
+    account = create_investment_account(balance: 1000)
+    (1..6).each { |days_ago| create_balance(account, date: days_ago.days.ago.to_date, amount: 1000) }
+    account.update!(status: "disabled", disabled_at: 3.days.ago)
+    period = Period.custom(start_date: 6.days.ago.to_date, end_date: 1.day.ago.to_date)
+    cutoff = 4.days.ago.to_date
+    value = ->(performance, after:) { performance.daily_returns.rows.select { |row| (row.date > cutoff) == after }.sum(&:value_close) }
+
+    uncut = Portfolio::Performance.new(family: @family, account_ids: [ account.id ], period: period)
+    performance = @statement.performance(period: period)
+
+    assert_operator value.call(uncut, after: true), :>, 0, "the fixture must hold value after the cut-off"
+    assert_equal 0, value.call(performance, after: true)
+    assert_equal value.call(uncut, after: false), value.call(performance, after: false)
+    assert_operator value.call(performance, after: false), :>, 0
+  end
+
+  # A disabled account keeps the sales it made before its cut-off, and only
+  # those, as #return_scopes keeps its balance days.
+  test "realized_gains counts a disabled account's sales only up to its cut-off" do
+    account = create_investment_account(balance: 1000)
+    security = create_portfolio_security
+    [ 10, 2 ].each do |days_ago|
+      date = days_ago.days.ago.to_date
+      account.holdings.create!(security: security, date: date, qty: 5, price: 150, amount: 750, currency: "USD", cost_basis: 100)
+      create_portfolio_trade(account: account, security: security, qty: -2, price: 150, date: date, label: "Sell")
+    end
+    account.update!(status: "disabled", disabled_at: 5.days.ago)
+    period = Period.last_30_days
+
+    uncut = Portfolio::RealizedGains.new(accounts: [ account ], period: period, currency: @family.currency)
+    realized = @statement.realized_gains(period: period)
+
+    assert_equal 2, uncut.trade_count, "the fixture must hold sales on both sides of the cut-off"
+    assert_equal 1, realized.trade_count
+    assert_equal 100, realized.net
+  end
+
+  test "realized_gains defaults to the family's custom month" do
+    @family.update!(month_start_day: 15)
+
+    travel_to Date.new(2026, 3, 20) do
+      assert_equal Date.new(2026, 3, 15), @statement.realized_gains.period.start_date
+    end
   end
 
   test "value_series sums the per-account balance series on every date of the period" do

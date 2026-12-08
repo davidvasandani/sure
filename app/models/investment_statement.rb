@@ -347,9 +347,20 @@ class InvestmentStatement
     )
   end
 
+  # How many investment accounts #period_return_trend leaves out of the
+  # period because a balance it reads has no rate into the family currency.
+  # Zero when everything converts, which is the ordinary case.
+  def period_return_unconvertible_count(period: Period.current_month)
+    period_return_unconvertible_account_ids(period).length
+  end
+
+  # An account with a balance in a currency that has no rate into the family
+  # currency is left out of both legs, so the start value and the flows cover
+  # the same accounts. #period_return_unconvertible_count says how many were
+  # left out, so a caller can show the figure as partial.
   def period_return_trend(period: Period.current_month)
     currency = family.currency
-    account_ids = investment_account_ids
+    account_ids = investment_account_ids - period_return_unconvertible_account_ids(period)
     return nil if account_ids.empty?
 
     absolute_return = ActiveRecord::Base.connection.select_value(
@@ -495,6 +506,63 @@ class InvestmentStatement
     Trend.new(
       current: Money.new(changes.sum { |c, _| c }, family.currency),
       previous: Money.new(changes.sum { |_, p| p }, family.currency)
+    )
+  end
+
+  # Time- and money-weighted returns, volatility, drawdown and the drivers
+  # breakdown for the family's investment accounts over `period`.
+  #
+  # The engine is read-only and cached, so it is safe from a GET.
+  #
+  # ACCOUNT SCOPE. The *historical* scope, matching #value_series and the
+  # net-worth series: a closed or disabled account keeps its history up to its
+  # cut-off date instead of vanishing from the return. Returns and the value
+  # chart are measured over the same accounts -- the alternative let a family
+  # that closed a large account see a return history contradicting its own
+  # chart.
+  #
+  # `active_until_dates` is what carries the cut-off: Portfolio::DailyReturns
+  # stops counting an account's balances and flows after its date, so the
+  # account contributes the days it was real and nothing after.
+  #
+  # The default period is the family's month, which starts on its custom
+  # month-start day when it has one (`Period.current_month_for`), as the
+  # period picker's default does.
+  def performance(period: Period.current_month_for(family))
+    Portfolio::Performance.new(
+      family: family,
+      account_ids: historical_scope.account_ids,
+      period: period,
+      user: user,
+      active_until_dates: historical_scope.active_until_dates
+    )
+  end
+
+  # What return method each account's data can support, keyed by account id.
+  # Callers must not quote a figure an account's scope does not support.
+  #
+  # Same historical scope as #performance, and for the same reason: an account
+  # whose history is inside the aggregate return must have a scope a reader can
+  # look up, or the per-account breakdown silently omits a contributor to the
+  # total it sits beside.
+  def return_scopes(period: Period.current_month_for(family))
+    Portfolio::ReturnScope.resolve_all(
+      accounts: historical_scope.accounts, period: period,
+      active_until_dates: historical_scope.active_until_dates
+    )
+  end
+
+  # Realised profit and loss over the period, by the month it was crystallised.
+  #
+  # Same historical scope, and for the same reason #performance gives: a
+  # realised-P&L timeline printed beside a return figure must be measured over
+  # the same accounts, or the two quietly describe different portfolios.
+  def realized_gains(period: Period.current_month_for(family))
+    Portfolio::RealizedGains.new(
+      accounts: historical_scope.accounts,
+      period: period,
+      currency: family.currency,
+      active_until_dates: historical_scope.active_until_dates
     )
   end
 
@@ -1095,6 +1163,31 @@ class InvestmentStatement
 
     def investment_account_ids
       @investment_account_ids ||= investment_accounts.pluck(:id)
+    end
+
+    # Accounts with a balance #period_return_trend reads -- one in the period,
+    # or the last one before it -- in a currency with no rate into the family
+    # currency. ExchangeRate.rate_sql already leaves such a row out, but row
+    # by row: the two legs read different rows, so the start value could stay
+    # while the flows measured against it go, or the other way round.
+    def period_return_unconvertible_account_ids(period)
+      @period_return_unconvertible_account_ids ||= {}
+      @period_return_unconvertible_account_ids[period.date_range] ||= begin
+        rows = Balance
+          .where(account_id: investment_account_ids)
+          .where(<<~SQL.squish, start_date: period.date_range.begin, end_date: period.date_range.end)
+            balances.date BETWEEN :start_date AND :end_date
+            OR balances.date = (
+              SELECT MAX(b2.date) FROM balances b2
+              WHERE b2.account_id = balances.account_id AND b2.date < :start_date
+            )
+          SQL
+          .distinct
+          .pluck(:account_id, :currency)
+
+        missing = ExchangeRate.currencies_without_rate(rows.map(&:last), to: family.currency)
+        rows.select { |_, currency| missing.include?(currency) }.map(&:first).uniq
+      end
     end
 
     def report_accounts
