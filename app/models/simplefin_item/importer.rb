@@ -772,6 +772,11 @@ class SimplefinItem::Importer
         if e.error_type == :access_forbidden
           simplefin_item.update!(status: :requires_update)
           raise e
+        elsif e.error_type == :not_ready
+          # The Bridge is still preparing; ask once more later instead of
+          # waiting for tomorrow's scheduled sync.
+          SimplefinNotReadyRetryJob.schedule_after(simplefin_item)
+          raise e
         elsif e.error_type == :invalid_url
           # The stored access URL fails the address check; only a new setup
           # token can fix it, so ask the user to reconnect.
