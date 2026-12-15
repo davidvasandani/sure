@@ -199,6 +199,78 @@ class I18nTest < ActiveSupport::TestCase
     end
   end
 
+  # The card Overview's interest and daily rate lines. Fallbacks would show
+  # English beside the translated label, so each locale that translates the
+  # label carries every form, with the placeholders English passes.
+  def test_card_interest_lines_exist_beside_the_interest_label
+    keys = %w[interest_if_not_paid_by interest_not_paid_by interest_if_not_paid interest_residual daily_rate_label interest_awaiting_sync].map { |key| "credit_cards.tabs.overview.#{key}" }
+    locales = I18n.available_locales.select do |locale|
+      I18n.t("credit_cards.tabs.overview.estimated_interest_label", locale: locale, fallback: false, default: nil)
+    end
+    assert_includes locales, :de
+
+    offenses = locales.flat_map do |locale|
+      keys.filter_map do |key|
+        value = I18n.t(key, locale: locale, fallback: false, default: nil)
+        next "#{locale}: #{key} is missing" if value.nil?
+
+        english = I18n.t(key, locale: :en, fallback: false, default: nil).to_s
+        "#{locale}: #{key} placeholders differ" if value.scan(/%\{\w+\}/).sort != english.scan(/%\{\w+\}/).sort
+      end
+    end
+
+    assert_empty offenses, offenses.join("\n")
+  end
+
+  # The card's credit limit and its usage. Fallbacks would show English beside
+  # the translated neighbouring field, toggle and Overview cards, so each
+  # locale that translates the neighbour carries these, with English's
+  # placeholders.
+  def test_card_credit_limit_keys_exist_beside_their_siblings
+    {
+      "credit_cards.form.available_credit" => %w[credit_cards.form.credit_limit credit_cards.form.credit_limit_placeholder],
+      "credit_cards.form.treat_balance_as_available_credit_description" => %w[credit_cards.form.treat_balance_as_available_credit_limit_note credit_cards.form.treat_balance_as_available_credit_lunchflow_limit_note],
+      "credit_cards.tabs.overview.statement_balance" => %w[credit_cards.tabs.overview.credit_limit credit_cards.tabs.overview.utilization]
+    }.each do |sibling, keys|
+      locales = I18n.available_locales.select { |locale| I18n.t(sibling, locale: locale, fallback: false, default: nil) }
+      assert_includes locales, :de
+
+      offenses = locales.flat_map do |locale|
+        keys.filter_map do |key|
+          value = I18n.t(key, locale: locale, fallback: false, default: nil)
+          next "#{locale}: #{key} is missing" if value.nil?
+
+          english = I18n.t(key, locale: :en, fallback: false, default: nil).to_s
+          "#{locale}: #{key} placeholders differ" if value.scan(/%\{\w+\}/).sort != english.scan(/%\{\w+\}/).sort
+        end
+      end
+
+      assert_empty offenses, offenses.join("\n")
+    end
+  end
+
+  # The card Overview's minimum warnings after a partial payment, before and
+  # after the due date, and when an earlier statement is the one past due.
+  # Each locale that translates the full-statement warning carries all three,
+  # with English's placeholders.
+  def test_card_unpaid_warning_exists_beside_the_minimum_warning
+    keys = %w[unpaid_after_payment unpaid_after_due_date earlier_unpaid_after_due_date].map { |key| "credit_cards.tabs.overview.#{key}" }
+    locales = I18n.available_locales.select do |locale|
+      I18n.t("credit_cards.tabs.overview.above_minimum", locale: locale, fallback: false, default: nil)
+    end
+    assert_includes locales, :de
+
+    offenses = keys.product(locales).filter_map do |key, locale|
+      english = I18n.t(key, locale: :en, fallback: false, default: nil).to_s
+      value = I18n.t(key, locale: locale, fallback: false, default: nil)
+      next "#{locale}: #{key} is missing" if value.nil?
+
+      "#{locale}: #{key} placeholders differ" if value.scan(/%\{\w+\}/).sort != english.scan(/%\{\w+\}/).sort
+    end
+
+    assert_empty offenses, offenses.join("\n")
+  end
+
   # The All bills default status option. Every bills locale must translate it,
   # or the default filter falls back to English.
   def test_bills_current_bills_label_exists_for_each_bills_locale
