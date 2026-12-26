@@ -4182,6 +4182,7 @@ components:
           - import_source_mappings
           - import_rows
           - import_mappings
+          - import_profiles
           - accounts
           - account_shares
           - account_providers
@@ -4232,6 +4233,9 @@ components:
               type: integer
               minimum: 0
             import_mappings:
+              type: integer
+              minimum: 0
+            import_profiles:
               type: integer
               minimum: 0
             accounts:
